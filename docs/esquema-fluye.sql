@@ -28,8 +28,8 @@ CREATE TABLE IF NOT EXISTS movements (
   account ENUM('personal','profesional') NOT NULL,
   kind ENUM('gasto','ingreso') NOT NULL,
   amount INT NOT NULL CHECK (amount BETWEEN 1 AND 999999999),
-  concept VARCHAR(80) NOT NULL, category VARCHAR(80) NOT NULL, date DATE NOT NULL,
-  note VARCHAR(400) NOT NULL DEFAULT '', created_at BIGINT NOT NULL, deleted_at BIGINT,
+  concept VARCHAR(1024) NOT NULL, category VARCHAR(80) NOT NULL, date DATE NOT NULL,
+  note VARCHAR(4096) NOT NULL DEFAULT '', created_at BIGINT NOT NULL, deleted_at BIGINT,
   INDEX movements_user_account_date (user_id, account, date DESC, created_at DESC),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

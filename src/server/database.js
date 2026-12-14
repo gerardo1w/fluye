@@ -238,6 +238,8 @@ export async function database() {
       const pool = mysql.createPool({ ...config, connectionLimit: 6, queueLimit: 24 });
       try {
         for (const statement of schema) await pool.query(statement);
+        await pool.query('ALTER TABLE movements MODIFY COLUMN concept VARCHAR(1024) NOT NULL').catch(() => {});
+        await pool.query("ALTER TABLE movements MODIFY COLUMN note VARCHAR(4096) NOT NULL DEFAULT ''").catch(() => {});
         await importLegacyAndBackup(pool, config);
         return pool;
       } catch (error) {

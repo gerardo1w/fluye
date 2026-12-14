@@ -1,10 +1,21 @@
 import { one, query } from './database.js';
 import { ACCOUNTS, ALL_CATEGORIES, CATEGORIES, KINDS, cents, today, validDate } from '../lib/finance.js';
+import { decryptField, encryptField } from './vault.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const UNDO_MS = 10000;
 const PAGE_SIZE = 6;
 const value = (data, key) => typeof data.get(key) === 'string' ? data.get(key).trim() : '';
+const normalizeSearch = (text) => String(text ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+async function decryptMovement(row) {
+  if (!row) return row;
+  const [concept, note] = await Promise.all([
+    decryptField(row.concept),
+    decryptField(row.note),
+  ]);
+  return { ...row, concept, note };
+}
 
 export function parseMovement(data) {
   const id = value(data, 'id');
@@ -27,7 +38,11 @@ export function parseMovement(data) {
 
 export async function saveMovement(userId, movement, edit = false) {
   const { id, account, kind, amount, concept, category, date, note } = movement;
-  const fields = [account, kind, amount, concept, category, date, note];
+  const [encryptedConcept, encryptedNote] = await Promise.all([
+    encryptField('concept', concept),
+    encryptField('note', note),
+  ]);
+  const fields = [account, kind, amount, encryptedConcept, category, date, encryptedNote];
   if (edit) {
     const result = await query(`UPDATE movements SET account=?, kind=?, amount=?, concept=?, category=?, date=?, note=?
       WHERE id=? AND user_id=? AND deleted_at IS NULL`, [...fields, id, userId]);
@@ -40,13 +55,15 @@ export async function saveMovement(userId, movement, edit = false) {
   } catch (error) {
     if (error.code !== 'ER_DUP_ENTRY') throw error;
   }
-  const saved = await one('SELECT * FROM movements WHERE id=? AND user_id=? AND deleted_at IS NULL', [id, userId]);
+  const saved = await decryptMovement(
+    await one('SELECT * FROM movements WHERE id=? AND user_id=? AND deleted_at IS NULL', [id, userId]),
+  );
   return Boolean(saved && ['account', 'kind', 'amount', 'concept', 'category', 'date', 'note'].every(key => saved[key] === movement[key]));
 }
 
 export async function movementById(userId, id) {
   if (!uuid.test(id || '')) return null;
-  return one('SELECT * FROM movements WHERE user_id=? AND id=? AND deleted_at IS NULL', [userId, id]);
+  return decryptMovement(await one('SELECT * FROM movements WHERE user_id=? AND id=? AND deleted_at IS NULL', [userId, id]));
 }
 
 export async function setDeleted(userId, id, undo) {
@@ -70,15 +87,23 @@ export async function undoRemaining(userId, id) {
 export async function movementDefaults(userId, account) {
   const latestCategory = (kind) => one(`SELECT category FROM movements
     WHERE user_id=? AND account=? AND kind=? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 1`, [userId, account, kind]);
-  const [expense, income, concepts] = await Promise.all([
+  const [expense, income, conceptRows] = await Promise.all([
     latestCategory('gasto'),
     latestCategory('ingreso'),
     query(`SELECT concept FROM movements WHERE user_id=? AND account=? AND deleted_at IS NULL
-      GROUP BY concept ORDER BY MAX(created_at) DESC, concept LIMIT 12`, [userId, account]),
+      ORDER BY created_at DESC, id DESC LIMIT 40`, [userId, account]),
   ]);
+  const decryptedConcepts = await Promise.all(conceptRows.map(({ concept }) => decryptField(concept)));
+  const uniqueConcepts = [];
+  for (const concept of decryptedConcepts) {
+    if (concept && !uniqueConcepts.includes(concept)) {
+      uniqueConcepts.push(concept);
+      if (uniqueConcepts.length >= 12) break;
+    }
+  }
   return {
     categories: { gasto: expense?.category, ingreso: income?.category },
-    concepts: concepts.map(({ concept }) => concept),
+    concepts: uniqueConcepts,
   };
 }
 
@@ -104,10 +129,6 @@ export function readFilters(params) {
 export async function listMovements(userId, account, filters, requestedPage = 1, exportAll = false) {
   const clauses = ['user_id=?', 'account=?', 'deleted_at IS NULL'];
   const args = [userId, account];
-  if (filters.q) {
-    clauses.push("CONCAT_WS(' ', concept, category, note) COLLATE utf8mb4_0900_ai_ci LIKE ? ESCAPE '='");
-    args.push('%' + filters.q.replace(/[=%_]/g, '=$&') + '%');
-  }
   const pairs = [
     ['category=?', filters.category], ['kind=?', filters.kind], ['date>=?', filters.from],
     ['date<=?', filters.to], ['amount>=?', filters.min ? cents(filters.min) : ''],
@@ -118,12 +139,23 @@ export async function listMovements(userId, account, filters, requestedPage = 1,
   }
   const where = clauses.join(' AND ');
   const select = `SELECT * FROM movements WHERE ${where} ORDER BY date DESC, created_at DESC, id DESC`;
-  if (exportAll) return query(select, args);
+  if (filters.q) {
+    const needle = normalizeSearch(filters.q);
+    const decrypted = await Promise.all((await query(select, args)).map(decryptMovement));
+    const matched = decrypted.filter((row) => normalizeSearch(`${row.concept} ${row.category} ${row.note}`).includes(needle));
+    if (exportAll) return matched;
+    const total = matched.length;
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const page = Math.min(pages, Math.max(1, Math.trunc(Number(requestedPage)) || 1));
+    const offset = (page - 1) * PAGE_SIZE;
+    return { rows: matched.slice(offset, offset + PAGE_SIZE), total, page, pages, offset };
+  }
+  if (exportAll) return Promise.all((await query(select, args)).map(decryptMovement));
   const { total } = await one(`SELECT COUNT(*) AS total FROM movements WHERE ${where}`, args);
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Math.trunc(Number(requestedPage)) || 1));
   const offset = (page - 1) * PAGE_SIZE;
-  const rows = await query(`${select} LIMIT ${PAGE_SIZE} OFFSET ${offset}`, args);
+  const rows = await Promise.all((await query(`${select} LIMIT ${PAGE_SIZE} OFFSET ${offset}`, args)).map(decryptMovement));
   return { rows, total, page, pages, offset };
 }
 
@@ -145,8 +177,9 @@ export async function dashboardData(userId, account) {
       ORDER BY date DESC, created_at DESC, id DESC LIMIT 5`, [userId, account]),
     one('SELECT amount FROM daily_limits WHERE user_id=? AND account=?', [userId, account]),
   ]);
+  const decryptedRecent = await Promise.all(recent.map(decryptMovement));
   const limit = limitRow?.amount ?? 15000;
-  return { ...stats, groups, recent, limit, date, available: Math.max(0, limit - stats.todaySpent) };
+  return { ...stats, groups, recent: decryptedRecent, limit, date, available: Math.max(0, limit - stats.todaySpent) };
 }
 
 export function setDailyLimit(userId, account, amount) {
